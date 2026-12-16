@@ -63,3 +63,77 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// Program ids cut into digits by powers of two: pid z's high digit alone (a copy index, pid z %
+// 4, the address ignores), both digits of pid z in swapped order, and a shifted and masked digit
+// of pid y. A digit's words 9 and 10 are its shift and width, -1 the rest of the program id.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @digits
+  // CHECK: tt.load {{.*}}terms = array<i64: 0, 0, 16, 1, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 2, 0, 16, -1, -1, -1, 0, 0, 2, -1, -1, 0>
+  // CHECK: tt.load {{.*}}terms = array<i64: 0, 0, 16, 1, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 2, 0, 64, -1, -1, -1, 0, 0, 0, 2, -1, 0, 2, 2, 0, 16, -1, -1, -1, 0, 0, 2, -1, -1, 0>
+  // CHECK: tt.load {{.*}}terms = array<i64: 0, 0, 16, 1, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 1, 0, 16, -1, -1, -1, 0, 0, 1, 2, -1, 0>
+  tt.func @digits(%x: !tt.ptr<f16>) {
+    %c1 = arith.constant 1 : i32
+    %c3 = arith.constant 3 : i32
+    %c4 = arith.constant 4 : i32
+    %c16 = arith.constant 16 : i32
+    %c64 = arith.constant 64 : i32
+    %pz = tt.get_program_id z : i32
+    %py = tt.get_program_id y : i32
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #blocked>
+    %xp = tt.splat %x : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>, #blocked>
+    %hi = arith.divsi %pz, %c4 : i32
+    %a0 = arith.muli %hi, %c16 : i32
+    %a1 = tt.splat %a0 : i32 -> tensor<16xi32, #blocked>
+    %a2 = arith.addi %a1, %r : tensor<16xi32, #blocked>
+    %pa = tt.addptr %xp, %a2 : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %va = tt.load %pa : tensor<16x!tt.ptr<f16>, #blocked>
+    %lo = arith.remsi %pz, %c4 : i32
+    %b0 = arith.muli %lo, %c64 : i32
+    %b1 = arith.addi %b0, %a0 : i32
+    %b2 = tt.splat %b1 : i32 -> tensor<16xi32, #blocked>
+    %b3 = arith.addi %b2, %r : tensor<16xi32, #blocked>
+    %pb = tt.addptr %xp, %b3 : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %vb = tt.load %pb : tensor<16x!tt.ptr<f16>, #blocked>
+    %sh = arith.shrui %py, %c1 : i32
+    %mk = arith.andi %sh, %c3 : i32
+    %d0 = arith.muli %mk, %c16 : i32
+    %d1 = tt.splat %d0 : i32 -> tensor<16xi32, #blocked>
+    %d2 = arith.addi %d1, %r : tensor<16xi32, #blocked>
+    %pd = tt.addptr %xp, %d2 : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %vd = tt.load %pd : tensor<16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// A KV head over 4 of 32 channels: the head is pid x / 4 and the channel's quarter of the head's
+// dims pid x % 4. Both digits lie inside the 5 channel bits, so each states all 5 in word 7, and
+// the runtime takes the low digit's 2 and the high digit's 3 from their shifts and widths.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+module attributes {im.channels = 32 : i64, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @head_over_channels
+  // CHECK: tt.load {{.*}}terms = array<i64: 0, 0, 16, 1, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 0, 0, 16, -1, -1, -1, 5, 0, 0, 2, -1, 0, 2, 0, 0, 128, -1, -1, -1, 5, 0, 2, -1, -1, 0>
+  tt.func @head_over_channels(%x: !tt.ptr<f16>) {
+    %c4 = arith.constant 4 : i32
+    %c16 = arith.constant 16 : i32
+    %c128 = arith.constant 128 : i32
+    %px = tt.get_program_id x : i32
+    %h = arith.divsi %px, %c4 : i32
+    %q = arith.remsi %px, %c4 : i32
+    %h1 = arith.muli %h, %c128 : i32
+    %q1 = arith.muli %q, %c16 : i32
+    %o0 = arith.addi %h1, %q1 : i32
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #blocked>
+    %o1 = tt.splat %o0 : i32 -> tensor<16xi32, #blocked>
+    %o2 = arith.addi %o1, %r : tensor<16xi32, #blocked>
+    %xp = tt.splat %x : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>, #blocked>
+    %p = tt.addptr %xp, %o2 : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %v = tt.load %p : tensor<16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}

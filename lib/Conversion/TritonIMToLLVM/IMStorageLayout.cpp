@@ -90,6 +90,7 @@ struct Term {
   Operation *source = nullptr; // Tile: the make_range. Iv: the scf.for.
   int64_t extent = 0;          // Tile: the range's size.
   Sym stride;                  // Elements per step of the term's coordinate.
+  int64_t shift = 0, width = -1; // Pid: the bits [shift, shift + width) of it, -1 the rest.
 };
 
 struct Expr {
@@ -101,7 +102,8 @@ bool addInto(Expr &a, const Expr &b) {
   a.base += b.base;
   for (const Term &t : b.terms) {
     auto it = llvm::find_if(a.terms, [&](const Term &u) {
-      return u.kind == t.kind && u.dim == t.dim && u.source == t.source;
+      return u.kind == t.kind && u.dim == t.dim && u.source == t.source &&
+             u.shift == t.shift && u.width == t.width;
     });
     if (it == a.terms.end()) {
       a.terms.push_back(t);
@@ -215,6 +217,32 @@ std::optional<Expr> linearize(Value v, int depth = 0) {
     if (!scale(*e, m))
       return std::nullopt;
     return e;
+  }
+  // A program id divided or taken modulo a power of two is a range of its bits, a digit.
+  if (isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp, arith::ShRSIOp,
+          arith::ShRUIOp, arith::AndIOp>(d)) {
+    auto c = foldSym(d->getOperand(1));
+    auto e = linearize(d->getOperand(0), depth + 1);
+    if (!c || !c->constant() || c->factor <= 0 || !e || e->base != 0 || e->terms.size() != 1)
+      return std::nullopt;
+    Term t = e->terms.front();
+    if (t.kind != Term::Pid || !t.stride.constant() || t.stride.factor != 1)
+      return std::nullopt;
+    int64_t f = c->factor;
+    bool shifts = isa<arith::ShRSIOp, arith::ShRUIOp>(d);
+    bool masks = isa<arith::AndIOp>(d);
+    if (masks ? !llvm::isPowerOf2_64(f + 1) : !shifts && !llvm::isPowerOf2_64(f))
+      return std::nullopt;
+    int64_t k = shifts ? f : (int64_t)llvm::Log2_64(masks ? f + 1 : f);
+    if (isa<arith::DivSIOp, arith::DivUIOp, arith::ShRSIOp, arith::ShRUIOp>(d)) {
+      t.shift += k;
+      t.width = t.width < 0 ? -1 : std::max<int64_t>(t.width - k, 0);
+    } else {
+      t.width = t.width < 0 ? k : std::min(t.width, k);
+    }
+    Expr out;
+    out.terms.push_back(t);
+    return out;
   }
   return std::nullopt;
 }
@@ -406,7 +434,8 @@ std::optional<Split> splitAddress(Operation *op, Value ptr) {
       return a.kind == Term::Iv;
     if (a.kind == Term::Iv)
       return loopDepth(a.source) > loopDepth(b.source);
-    return a.dim < b.dim;
+    // A program id's low digit before its high one, as its value counts.
+    return a.dim != b.dim ? a.dim < b.dim : a.shift < b.shift;
   });
   return s;
 }
@@ -447,8 +476,12 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
       pushSym(*foldSym(loop.getUpperBound()));
       words.push_back(*getConstantIntValue(loop.getStep()));
     } else {
+      // A program id's words: x's channel bits, of which a digit holds those in its range, then
+      // the digit's shift and width where a loop keeps its bound's arguments, both -1 for the
+      // whole program id.
       int64_t chBits = t.kind == Term::Pid && t.dim == 0 ? channelBits : 0;
-      words.append({chBits, 0, -1, -1, -1, 0});
+      bool whole = t.shift == 0 && t.width < 0;
+      words.append({chBits, 0, whole ? -1 : t.shift, t.width, -1, 0});
     }
   }
   Builder b(op->getContext());
@@ -544,17 +577,22 @@ std::optional<BitMap> elementBitMap(const Split &s, RankedTensorType ty, int nbi
     if (k < 0)
       return std::nullopt;
     if (j + 1 < s.iters.size()) {
-      // A program id below another term would need the grid, which a compile does not know.
-      auto loop = dyn_cast_or_null<scf::ForOp>(t.source);
-      auto lb = loop ? getConstantIntValue(loop.getLowerBound()) : std::nullopt;
-      auto ub = loop ? getConstantIntValue(loop.getUpperBound()) : std::nullopt;
-      auto step = loop ? getConstantIntValue(loop.getStep()) : std::nullopt;
-      if (!lb || !ub || !step || *step <= 0 || *ub <= *lb)
-        return std::nullopt;
-      int64_t trip = (*ub - *lb + *step - 1) / *step;
-      if (!llvm::isPowerOf2_64(trip))
-        return std::nullopt;
-      ebits = llvm::Log2_64(trip);
+      // A program id below another term would need the grid, which a compile does not know,
+      // unless it is a digit of known width.
+      if (t.kind == Term::Pid && t.width >= 0) {
+        ebits = t.width;
+      } else {
+        auto loop = dyn_cast_or_null<scf::ForOp>(t.source);
+        auto lb = loop ? getConstantIntValue(loop.getLowerBound()) : std::nullopt;
+        auto ub = loop ? getConstantIntValue(loop.getUpperBound()) : std::nullopt;
+        auto step = loop ? getConstantIntValue(loop.getStep()) : std::nullopt;
+        if (!lb || !ub || !step || *step <= 0 || *ub <= *lb)
+          return std::nullopt;
+        int64_t trip = (*ub - *lb + *step - 1) / *step;
+        if (!llvm::isPowerOf2_64(trip))
+          return std::nullopt;
+        ebits = llvm::Log2_64(trip);
+      }
     }
     for (int64_t i = 0; i < ebits && k + i < nbits; ++i)
       if (!claim(k + i, 0, int64_t(1) << (multLog + i)))
