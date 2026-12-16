@@ -426,6 +426,10 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
     im = *r;
   }
 
+  // The low bits of the x program id that pick the channel, in the word a loop's lower bound
+  // takes, since a program id has none.
+  auto channels = op->getParentOfType<ModuleOp>()->getAttrOfType<IntegerAttr>("im.channels");
+  int64_t channelBits = channels ? (int64_t)llvm::Log2_64(channels.getInt()) : 0;
   SmallVector<int64_t> words;
   auto pushSym = [&](const Sym &s) {
     words.push_back(s.factor);
@@ -443,7 +447,8 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
       pushSym(*foldSym(loop.getUpperBound()));
       words.push_back(*getConstantIntValue(loop.getStep()));
     } else {
-      words.append({0, 0, -1, -1, -1, 0});
+      int64_t chBits = t.kind == Term::Pid && t.dim == 0 ? channelBits : 0;
+      words.append({chBits, 0, -1, -1, -1, 0});
     }
   }
   Builder b(op->getContext());

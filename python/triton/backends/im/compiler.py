@@ -235,6 +235,10 @@ class IMOptions:
     # among those that keep whole column words in a lane. A stated chunk, split or bank axis
     # stays as stated.
     im_select_layout: bool = False
+    # Channels the program instances spread over, a power of two: the low bits of the x program
+    # id pick the channel, stated in each storage map (so it needs im_storage_layout), and an
+    # instance runs on the banks of its channel. 1 keeps one channel.
+    im_channels: int = 1
 
     def __post_init__(self):
         bad = set(self.skip_passes) - _SKIPPABLE
@@ -265,6 +269,12 @@ class IMOptions:
                 f"expected one of {sorted(_ALIGNS)}")
         if self.im_dq_bits and int(self.im_dq_bits) < 1:
             raise ValueError(f"im_dq_bits={self.im_dq_bits!r}; must be positive")
+        channels = int(self.im_channels)
+        if channels < 1 or channels & (channels - 1):
+            raise ValueError(f"im_channels={self.im_channels!r}; want a power of two")
+        if channels > 1 and not self.im_storage_layout:
+            raise ValueError("im_channels states the channel in the storage maps, set "
+                             "im_storage_layout too")
         if self.im_polygroups:
             try:
                 groups = _polygroups(self.im_polygroups)
@@ -344,6 +354,8 @@ def _stamp_module(mod, options: IMOptions) -> None:
         stamp("im.lane_chunk", f"{int(options.im_lane_chunk)} : i64")
     if options.im_incoming:
         stamp("im.incoming", array(_incoming(options.im_incoming)))
+    if int(options.im_channels) > 1:
+        stamp("im.channels", f"{int(options.im_channels)} : i64")
 
 
 class IMBackend(BaseBackend):
