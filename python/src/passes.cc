@@ -140,6 +140,10 @@ void init_triton_passes_convert(py::module &&m) {
                      triton::im::createConvertTritonIMToLLVMPass);
   ADD_PASS_WRAPPER_0("add_rewrite_im_layout",
                      triton::im::createRewriteIMLayoutPass);
+  ADD_PASS_WRAPPER_0("add_im_linear_layouts",
+                     triton::im::createIMLinearLayoutsPass);
+  ADD_PASS_WRAPPER_0("add_im_storage_layout",
+                     triton::im::createIMStorageLayoutPass);
   ADD_PASS_WRAPPER_0("add_im_tile_boundary",
                      triton::im::createIMTileBoundaryPass);
   ADD_PASS_WRAPPER_0("add_im_lane_fold", triton::im::createIMLaneFoldPass);

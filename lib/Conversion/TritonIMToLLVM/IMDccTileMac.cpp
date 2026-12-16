@@ -19,6 +19,7 @@
 #include "IMContraction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Pass/Pass.h"
+#include "triton/Conversion/TritonIMToLLVM/IMLayout.h"
 #include "triton/Conversion/TritonIMToLLVM/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -51,11 +52,11 @@ constexpr llvm::StringLiteral kAddrAttr = "im.dcc-mac-addr";
 static std::optional<SmallVector<int64_t>> macGeometry(triton::LoadOp ld, unsigned axis,
                                                        int64_t vpc) {
   auto ty = cast<RankedTensorType>(ld.getType());
-  auto enc = cast<ttg::BlockedEncodingAttr>(ty.getEncoding());
+  std::optional<triton::im::BlockedView> view = triton::im::blockedView(ty);
   auto st = elemStrides(ld.getPtr());
-  if (!st || st->size() != (size_t)ty.getRank())
+  if (!view || !st || st->size() != (size_t)ty.getRank())
     return std::nullopt;
-  auto tpw = enc.getThreadsPerWarp();
+  ArrayRef<unsigned> tpw = view->threadsPerWarp;
   int head = -1;
   for (unsigned dim = 0; dim < tpw.size(); ++dim)
     if (tpw[dim] > 1)
@@ -78,12 +79,12 @@ static std::optional<SmallVector<int64_t>> macGeometry(triton::LoadOp ld, unsign
 /// Reads one DCC MAC covers for this load, or 0 when its lane tile is not DCC's.
 static int64_t readsPerMac(triton::LoadOp ld, unsigned axis, int64_t dqBits) {
   auto ty = dyn_cast<RankedTensorType>(ld.getType());
-  auto enc = ty ? dyn_cast_or_null<ttg::BlockedEncodingAttr>(ty.getEncoding()) : nullptr;
-  if (!enc)
+  std::optional<triton::im::BlockedView> view =
+      ty ? triton::im::blockedView(ty) : std::nullopt;
+  if (!view)
     return 0;
-  auto spt = enc.getSizePerThread();
-  auto order = enc.getOrder();
-  auto tpw = enc.getThreadsPerWarp();
+  ArrayRef<unsigned> spt = view->sizePerThread, order = view->order,
+                     tpw = view->threadsPerWarp;
   int64_t vpc = std::max<int64_t>(1, dqBits / ty.getElementType().getIntOrFloatBitWidth());
   SmallVector<unsigned> wide;
   for (unsigned d : order)

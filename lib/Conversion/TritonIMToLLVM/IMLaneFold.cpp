@@ -17,6 +17,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
+#include "triton/Conversion/TritonIMToLLVM/IMLayout.h"
 #include "triton/Conversion/TritonIMToLLVM/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -57,16 +58,14 @@ struct IMLaneFoldPass : public triton::im::impl::IMLaneFoldBase<IMLaneFoldPass> 
     bool unknown = false;
     mod.walk([&](triton::ReduceOp red) {
       auto ty = cast<RankedTensorType>(red.getOperands()[0].getType());
-      auto enc = dyn_cast_or_null<ttg::BlockedEncodingAttr>(ty.getEncoding());
-      if (!enc) {
+      std::optional<triton::im::BlockedView> view = triton::im::blockedView(ty);
+      if (!view) {
         unknown = true;
         return;
       }
       unsigned axis = red.getAxis();
-      auto spt = enc.getSizePerThread();
-      auto order = enc.getOrder();
-      auto tpw = enc.getThreadsPerWarp();
-      auto wpc = enc.getWarpsPerCTA();
+      ArrayRef<unsigned> spt = view->sizePerThread, order = view->order,
+                         tpw = view->threadsPerWarp, wpc = view->warpsPerCTA;
       // In-column when the reduced axis is the lane's register-fastest one, the first
       // in `order` with more than one value per lane. Placement follows access order,
       // so that run of values is what shares a column.

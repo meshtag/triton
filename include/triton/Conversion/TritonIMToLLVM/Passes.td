@@ -55,6 +55,36 @@ def RewriteIMLayout : Pass<"rewrite-im-layout", "mlir::ModuleOp"> {
                            "mlir::triton::gpu::TritonGPUDialect"];
 }
 
+// Restates every tensor layout as #ttg.linear, the linear map from register and
+// lane bits to tensor indices that the layout already is.
+def IMLinearLayouts : Pass<"im-linear-layouts", "mlir::ModuleOp"> {
+  let summary = "Restate every distributed tensor encoding as #ttg.linear";
+  let description = [{
+    Replaces each #blocked encoding with the #ttg.linear encoding of its tile,
+    which Triton fits to each tensor's shape as it fits the #blocked one. A
+    #slice keeps its parent, the passes and the lowering after it read layouts
+    only as linear maps, and the placement of every value is unchanged.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
+
+def IMStorageLayout : Pass<"im-storage-layout", "mlir::ModuleOp"> {
+  let summary = "State the slot each value of a pointer argument takes in its lane";
+  let description = [{
+    Stamps each tt.load and tt.store with `im.storage`, the map from a value's
+    element offset to its lane and its slot in the lane's slab. The address is
+    split into tile dimensions, loop iterations and program ids with strides
+    that are constants times kernel scalar arguments. Tile bits reach lane and
+    register bits through the access's layout, and the slot is the register
+    rank plus the register count times the iteration rank. An access outside
+    this model is stamped `unmapped`. The lowering writes the stamps into
+    @__pim_storage_table.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
+
 // Stamps what the runtimes need to know about each operand, read back through
 // emitPimLayoutTable.
 def IMOperandResidencyLayout

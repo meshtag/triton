@@ -215,6 +215,14 @@ class IMOptions:
     # each rotation's keys. Written into the artifact as __anaheim_polygroups and
     # __anaheim_polygroup_split with placement scheme 3, which only the anaheim runtime takes.
     im_polygroups: str = ""
+    # Every tensor layout restated as #ttg.linear at the end of make_ttgir (im-linear-layouts),
+    # so the passes and the lowering after it read layouts as linear maps. Placement is
+    # unchanged. Off until the LLVM IR it gives matches the blocked path on every kernel.
+    im_linear_layouts: bool = False
+    # Each access stamped with the slot its values take in the lane's slab (im-storage-layout,
+    # last before scf-to-cf), which the lowering states as @__pim_storage_table and the runtime
+    # places by. Off until the runtime's first-touch slots agree with it on every kernel.
+    im_storage_layout: bool = False
 
     def __post_init__(self):
         bad = set(self.skip_passes) - _SKIPPABLE
@@ -434,6 +442,8 @@ class IMBackend(BaseBackend):
         passes.common.add_licm(pm)
         passes.common.add_canonicalizer(pm)
         _add_cse(pm, skip)
+        if options.im_linear_layouts:
+            passes.convert.add_im_linear_layouts(pm)
         pm.run(mod, "make_ttgir")
 
         if _im_debug():
@@ -456,6 +466,9 @@ class IMBackend(BaseBackend):
         # After im-tile-boundary, which marks the tile loop that the step index reads.
         passes.convert.add_im_optipim_mac(pm)
         passes.convert.add_im_relu_opcode(pm)
+        # Last before scf-to-cf, so it reads the loops and accesses the lowering emits.
+        if options.im_storage_layout:
+            passes.convert.add_im_storage_layout(pm)
         passes.convert.add_scf_to_cf(pm)
         passes.convert.add_convert_triton_im_to_llvm(pm)
         passes.convert.add_index_to_llvmir(pm)

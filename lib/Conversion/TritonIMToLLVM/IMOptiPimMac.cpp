@@ -28,6 +28,7 @@
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Pass/Pass.h"
+#include "triton/Conversion/TritonIMToLLVM/IMLayout.h"
 #include "triton/Conversion/TritonIMToLLVM/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -137,7 +138,9 @@ struct LaneCells {
 
 static FailureOr<LaneCells> cellsPerLane(arith::MulFOp mul, ArrayRef<int64_t> bound) {
   auto prodTy = cast<RankedTensorType>(mul.getType());
-  auto blocked = cast<ttg::BlockedEncodingAttr>(prodTy.getEncoding());
+  std::optional<triton::im::BlockedView> blocked = triton::im::blockedView(prodTy);
+  if (!blocked)
+    return mul.emitError() << "im.optipim_mac needs a blocked product layout";
   int64_t rank = prodTy.getRank();
   ArrayRef<int64_t> shape = prodTy.getShape();
   LaneCells out;
@@ -173,10 +176,10 @@ static FailureOr<LaneCells> cellsPerLane(arith::MulFOp mul, ArrayRef<int64_t> bo
     out.exact[l] = on.size();
   }
 
-  auto spt = blocked.getSizePerThread(), tpw = blocked.getThreadsPerWarp();
+  ArrayRef<unsigned> spt = blocked->sizePerThread, tpw = blocked->threadsPerWarp;
   out.shift.assign(rank, 0);
   int64_t lanes = 1;
-  for (unsigned d : blocked.getOrder()) {
+  for (unsigned d : blocked->order) {
     out.shift[d] = llvm::Log2_64(lanes);
     lanes *= tpw[d];
   }
@@ -275,16 +278,16 @@ static LLVM::LLVMFuncOp declareMacFn(ModuleOp mod) {
 
 /// The loop of MAC calls where the contraction executes, its trip count the lane's cells over
 /// `valuesPerMac`, computed from the lane id at the top of the kernel.
-static void emitMacLoop(ModuleOp mod, triton::ReduceOp red, ttg::BlockedEncodingAttr blocked,
-                        ArrayRef<int64_t> bound, const LaneCells &cells,
-                        int64_t valuesPerMac) {
+static void emitMacLoop(ModuleOp mod, triton::ReduceOp red,
+                        const triton::im::BlockedView &blocked, ArrayRef<int64_t> bound,
+                        const LaneCells &cells, int64_t valuesPerMac) {
   auto func = red->getParentOfType<triton::FuncOp>();
   OpBuilder b(mod.getContext());
   b.setInsertionPointToStart(&func.getBody().front());
   Location loc = red.getLoc();
   Type i32 = b.getI32Type();
   auto cst = [&](int64_t v) -> Value { return arith::ConstantIntOp::create(b, loc, v, 32); };
-  auto spt = blocked.getSizePerThread(), tpw = blocked.getThreadsPerWarp();
+  ArrayRef<unsigned> spt = blocked.sizePerThread, tpw = blocked.threadsPerWarp;
   Value cellsOn = cst(cells.uniform);
   if (!cells.laneDims.empty()) {
     Value tid = mlir::gpu::ThreadIdOp::create(b, loc, mlir::gpu::Dimension::x);
@@ -336,8 +339,8 @@ static LogicalResult lowerMacs(ModuleOp mod) {
                             << "-bit values, and this factor loads " << bits << "-bit ones";
 
   auto prodTy = cast<RankedTensorType>(c->product.getType());
-  auto blocked = dyn_cast_or_null<ttg::BlockedEncodingAttr>(prodTy.getEncoding());
-  if (!blocked || llvm::any_of(blocked.getWarpsPerCTA(), [](unsigned w) { return w != 1; }))
+  std::optional<triton::im::BlockedView> blocked = triton::im::blockedView(prodTy);
+  if (!blocked || llvm::any_of(blocked->warpsPerCTA, [](unsigned w) { return w != 1; }))
     return c->product.emitError() << "im.optipim_mac needs a blocked product layout on one "
                                      "warp";
 
@@ -350,7 +353,7 @@ static LogicalResult lowerMacs(ModuleOp mod) {
   FailureOr<std::array<int64_t, 5>> step = stepMap(c->reduce, mod);
   if (failed(step))
     return failure();
-  emitMacLoop(mod, c->reduce, blocked, *bound, *cells, kValuesPerMac);
+  emitMacLoop(mod, c->reduce, *blocked, *bound, *cells, kValuesPerMac);
 
   Builder attrs(mod.getContext());
   SmallVector<int64_t> perLane;

@@ -11,6 +11,7 @@
 
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Conversion/TritonIMToLLVM/IMLayout.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -185,6 +186,94 @@ static void emitPimLayoutTable(ModuleOp mod) {
   // bank count and the lanes the harness replays.
   emitI32(b, loc, "__pim_lanes",
           (int32_t)ttg::TritonGPUDialect::getThreadsPerWarp(mod));
+}
+
+// --------------------------------------------------------------------------
+// The storage table, the slot each value takes in its lane
+// --------------------------------------------------------------------------
+
+static constexpr int kStoreMaxTerms = 9;
+static constexpr int kStoreTermWords = 13;
+static constexpr int kStoreMaxTiles = 3;
+static constexpr int kStoreMaxBits = 20;
+/// A record is { operand_arg, flags, num_terms, reg_bits, base, num_tiles }, then
+/// kStoreMaxTerms terms of { kind, dim, extent, stride factor, arg, arg, arg, lb, ub factor,
+/// arg, arg, arg, step }, tiles first, then each tile's (lane, register) image per bit at
+/// kStoreMaxBits pairs a tile. flags: 1 when two accesses state different maps, 2 when an
+/// access is outside the model. num_terms is -1 when no access states a map. Must equal
+/// PIM_STORAGE_REC_WORDS in the runtimes' pim_layout_table.h.
+static constexpr int kStoreRecWords =
+    6 + kStoreMaxTerms * kStoreTermWords + kStoreMaxTiles * kStoreMaxBits * 2;
+
+/// @__pim_storage_table from the im.storage stamps, the first stamp of each argument. Emitted
+/// whole whenever im-storage-layout ran, since a library left on the runtime's weak default
+/// could have dyld bind it to another kernel's table.
+static void emitPimStorageTable(ModuleOp mod) {
+  if (!mod->hasAttr("im.storage_layout"))
+    return;
+  struct Rec {
+    DictionaryAttr stamp;
+    int32_t flags = 0;
+  };
+  llvm::MapVector<int64_t, Rec> byArg;
+  mod.walk([&](Operation *op) {
+    auto d = dyn_cast_or_null<DictionaryAttr>(op->getDiscardableAttr("im.storage"));
+    auto arg = d ? d.getAs<IntegerAttr>("operand_arg") : IntegerAttr();
+    if (!arg)
+      return;
+    Rec &r = byArg[arg.getInt()];
+    if (d.get("unmapped"))
+      r.flags |= 2;
+    else if (!r.stamp)
+      r.stamp = d;
+    else if (r.stamp != d)
+      r.flags |= 1;
+  });
+
+  auto fits = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+  SmallVector<int32_t> flat;
+  for (auto &[arg, r] : byArg) {
+    SmallVector<int32_t> rec(kStoreRecWords, 0);
+    rec[0] = (int32_t)arg;
+    rec[1] = r.flags;
+    rec[2] = -1;
+    if (r.stamp) {
+      ArrayRef<int64_t> terms = r.stamp.getAs<DenseI64ArrayAttr>("terms").asArrayRef();
+      ArrayRef<int64_t> images = r.stamp.getAs<DenseI64ArrayAttr>("images").asArrayRef();
+      int64_t nTerms = (int64_t)terms.size() / kStoreTermWords;
+      int64_t nTiles = r.stamp.getAs<IntegerAttr>("tiles").getInt();
+      int64_t base = r.stamp.getAs<IntegerAttr>("base").getInt();
+      bool ok = nTerms <= kStoreMaxTerms && nTiles <= kStoreMaxTiles && fits(base) &&
+                llvm::all_of(terms, fits);
+      for (int64_t j = 0; ok && j < nTiles; ++j)
+        ok = llvm::Log2_64(terms[j * kStoreTermWords + 2]) <= kStoreMaxBits;
+      if (ok) {
+        rec[2] = (int32_t)nTerms;
+        rec[3] = (int32_t)r.stamp.getAs<IntegerAttr>("reg_bits").getInt();
+        rec[4] = (int32_t)base;
+        rec[5] = (int32_t)nTiles;
+        for (size_t i = 0; i < terms.size(); ++i)
+          rec[6 + i] = (int32_t)terms[i];
+        size_t img = 6 + kStoreMaxTerms * kStoreTermWords, at = 0;
+        for (int64_t j = 0; j < nTiles; ++j) {
+          size_t n = 2 * llvm::Log2_64(terms[j * kStoreTermWords + 2]);
+          for (size_t i = 0; i < n; ++i)
+            rec[img + j * kStoreMaxBits * 2 + i] = (int32_t)images[at + i];
+          at += n;
+        }
+      } else {
+        rec[1] |= 2;
+      }
+    }
+    flat.append(rec);
+  }
+  OpBuilder b = OpBuilder::atBlockBegin(mod.getBody());
+  Location loc = mod.getLoc();
+  if (flat.empty())
+    flat.push_back(0); // a table of its own even with no record
+  emitI32Table(b, loc, "__pim_storage_table", flat);
+  emitI32(b, loc, "__pim_storage_count", (int32_t)byArg.size());
+  emitI32(b, loc, "__pim_storage_rec_words", kStoreRecWords);
 }
 
 // --------------------------------------------------------------------------
@@ -454,12 +543,11 @@ static LogicalResult emitOptiPimConv(ModuleOp mod) {
   // mask switches off. A conjunct `make_range < constant` on a dimension the lane holds
   // whole bounds that dimension, and a mask on a lane dimension only idles whole lanes.
   auto prodTy = cast<RankedTensorType>(found->product.getType());
-  auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(prodTy.getEncoding());
+  std::optional<BlockedView> blocked = blockedView(prodTy);
   if (!blocked)
     return mod.emitError() << "im.optipim_conv needs a blocked product layout";
-  SmallVector<int64_t> active(blocked.getSizePerThread().begin(),
-                              blocked.getSizePerThread().end());
-  auto tpw = blocked.getThreadsPerWarp();
+  SmallVector<int64_t> active(blocked->sizePerThread.begin(), blocked->sizePerThread.end());
+  ArrayRef<unsigned> tpw = blocked->threadsPerWarp;
   LogicalResult counted = success();
   auto bound = [&](triton::LoadOp ld) {
     Value mask = ld.getMask();
@@ -625,6 +713,7 @@ LogicalResult mlir::triton::im::emitArtifact(ModuleOp mod) {
   // LLVM IR lists them in the reverse of this order.
   emitOptiPimStatements(mod);
   emitPimLayoutTable(mod);
+  emitPimStorageTable(mod);
   emitAnaheimPolyGroups(mod);
   emitDccTileMac(mod);
   if (failed(emitDccAccGrf(mod)))

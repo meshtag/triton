@@ -33,6 +33,7 @@
 /// @__pim_opt_<x>.
 
 #include "IMContraction.h"
+#include "triton/Conversion/TritonIMToLLVM/IMLayout.h"
 #include "triton/Conversion/TritonIMToLLVM/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -75,10 +76,10 @@ static uint32_t laneAxisMask(Type ty) {
   auto tt = dyn_cast<RankedTensorType>(ty);
   if (!tt)
     return 0u;
-  auto blocked = dyn_cast_or_null<ttg_::BlockedEncodingAttr>(tt.getEncoding());
+  std::optional<triton::im::BlockedView> blocked = triton::im::blockedView(tt);
   if (!blocked)
     return 0u;
-  auto tpw = blocked.getThreadsPerWarp();
+  ArrayRef<unsigned> tpw = blocked->threadsPerWarp;
   uint32_t m = 0u;
   for (int d = 0; d < tt.getRank(); ++d)
     if (tpw[d] > 1 && tt.getShape()[d] > 1)
@@ -90,13 +91,13 @@ static uint32_t laneAxisMask(Type ty) {
 /// Every dim with tpw > 1 is in it, so the extents multiply to the lane count.
 static std::optional<SmallVector<std::pair<int32_t, int32_t>>> laneAxes(Type ty) {
   auto tt = dyn_cast<RankedTensorType>(ty);
-  auto blocked = tt ? dyn_cast_or_null<ttg_::BlockedEncodingAttr>(tt.getEncoding())
-                    : ttg_::BlockedEncodingAttr();
+  std::optional<triton::im::BlockedView> blocked =
+      tt ? triton::im::blockedView(tt) : std::nullopt;
   if (!blocked)
     return std::nullopt;
   SmallVector<std::pair<int32_t, int32_t>> out;
-  auto tpw = blocked.getThreadsPerWarp();
-  for (unsigned d : blocked.getOrder())
+  ArrayRef<unsigned> tpw = blocked->threadsPerWarp;
+  for (unsigned d : blocked->order)
     if (tpw[d] > 1)
       out.push_back({(int32_t)d, (int32_t)tpw[d]});
   return out;
@@ -108,10 +109,10 @@ static int64_t laneReplicationFactor(Type ty, uint32_t occ) {
   auto tt = dyn_cast<RankedTensorType>(ty);
   if (!tt)
     return 1;
-  auto blocked = dyn_cast_or_null<ttg_::BlockedEncodingAttr>(tt.getEncoding());
+  std::optional<triton::im::BlockedView> blocked = triton::im::blockedView(tt);
   if (!blocked)
     return 1;
-  auto tpw = blocked.getThreadsPerWarp();
+  ArrayRef<unsigned> tpw = blocked->threadsPerWarp;
   int64_t f = 1;
   for (int d = 0; d < tt.getRank(); ++d)
     if (tpw[d] > 1 && tt.getShape()[d] > 1 && !((occ >> d) & 1u))
@@ -566,14 +567,14 @@ static int64_t accCellsPerLane(triton::StoreOp st) {
   // Lanes come off the carried tensor's own encoding; the stored type stands in when
   // the carried value has none, and no layout anywhere means one lane holds it all.
   auto perLane = [&](RankedTensorType rt) -> int64_t {
-    auto blocked = dyn_cast_or_null<ttg_::BlockedEncodingAttr>(rt.getEncoding());
+    std::optional<triton::im::BlockedView> blocked = triton::im::blockedView(rt);
     if (!blocked)
-      blocked = dyn_cast_or_null<ttg_::BlockedEncodingAttr>(storedTy.getEncoding());
+      blocked = triton::im::blockedView(storedTy);
     int64_t cells = 1;
     for (int d = 0; d < rt.getRank(); ++d) {
       int64_t tpw = 1;
-      if (blocked && d < (int)blocked.getThreadsPerWarp().size())
-        tpw = blocked.getThreadsPerWarp()[d];
+      if (blocked && d < (int)blocked->threadsPerWarp.size())
+        tpw = blocked->threadsPerWarp[d];
       cells *= (rt.getShape()[d] + tpw - 1) / tpw;
     }
     return cells;
