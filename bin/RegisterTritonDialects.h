@@ -149,6 +149,7 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::im::registerRewriteIMLayoutPass();
   mlir::triton::im::registerIMLinearLayoutsPass();
   mlir::triton::im::registerIMStorageLayoutPass();
+  mlir::triton::im::registerIMSelectLayoutPass();
   mlir::triton::im::registerIMOperandResidencyLayoutPass();
   mlir::triton::im::registerIMTileBoundaryPass();
   mlir::triton::im::registerIMLaneFoldPass();

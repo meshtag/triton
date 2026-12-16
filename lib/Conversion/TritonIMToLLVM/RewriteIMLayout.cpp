@@ -87,10 +87,13 @@ static SmallVector<int64_t> projectSplit(ArrayRef<int64_t> split, int rank) {
 ///
 /// This makes the "register" (per-thread) dimension contiguous so that
 /// each PIM bank accesses a consecutive slice of the tensor.
+///
+/// `chunk`, when nonzero, caps sizePerThread on the lane axis, so a lane holds chunks of that
+/// many values and the tile repeats over the registers, as im.lane_chunk states.
 static Attribute buildIMEncoding(RankedTensorType tensorType,
                                  int threadsPerWarp, int numWarps,
                                  int bankAxis, int64_t bankExtent = 0,
-                                 ArrayRef<int64_t> bankSplit = {}) {
+                                 ArrayRef<int64_t> bankSplit = {}, int64_t chunk = 0) {
   auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(tensorType.getEncoding());
   if (!blocked)
     return {};
@@ -136,6 +139,9 @@ static Attribute buildIMEncoding(RankedTensorType tensorType,
     spt = llvm::bit_floor(spt);
     newSizePerThread[d] = spt;
   }
+  // A 1-D tile carries its lanes on its one axis.
+  if (chunk > 0 && rank == 1)
+    newSizePerThread[0] = std::min<unsigned>(newSizePerThread[0], (unsigned)chunk);
 
   // If nothing changed, skip. A stated bank axis that is not the fastest dim counts as a
   // change, since moving every lane there can leave sizePerThread as it was.
@@ -162,6 +168,8 @@ static Attribute buildIMEncoding(RankedTensorType tensorType,
   for (int d = 0; d < rank; ++d)
     spt[d] = std::max<unsigned>(1, llvm::bit_floor((unsigned)(shape[d] /
                                                               (tpw[d] * wpc[d]))));
+  if (chunk > 0)
+    spt[laneAxis] = std::min<unsigned>(spt[laneAxis], (unsigned)chunk);
   return ttg::BlockedEncodingAttr::get(tensorType.getContext(), spt, tpw, wpc,
                                        order, cgaLayout);
 }
@@ -172,6 +180,7 @@ struct BankChoice {
   SmallVector<int64_t> split;
   int axis = -1;
   int64_t extent = 0;
+  int64_t chunk = 0; // im.lane_chunk, 0 for one chunk a lane
 };
 
 /// The placement the module states or derives. Refuses a placement that puts banks on a
@@ -179,6 +188,14 @@ struct BankChoice {
 /// is too short to hold the banks on.
 static FailureOr<BankChoice> chooseBankAxis(ModuleOp mod, int threadsPerWarp) {
   BankChoice c;
+  if (auto a = mod->getAttrOfType<IntegerAttr>("im.lane_chunk")) {
+    c.chunk = a.getInt();
+    if (c.chunk < 1 || !llvm::isPowerOf2_64(c.chunk))
+      return mod.emitError() << "im.lane_chunk must be a power of two, not " << c.chunk;
+    if (mod->hasAttr("im.bank_split"))
+      return mod.emitError() << "im.lane_chunk and im.bank_split both set; a split states "
+                             << "its own per-axis lane counts.";
+  }
   // Per-axis lane counts. Product must be the bank count: every bank still gets
   // exactly one lane, the split only says which axes they spread over.
   if (auto a = mod->getAttrOfType<DenseI64ArrayAttr>("im.bank_split")) {
@@ -340,7 +357,7 @@ static void substituteEncodings(ModuleOp mod, const BankChoice &c, int threadsPe
     if (!be || encSubst.count(be))
       return;
     auto rebuilt = dyn_cast_or_null<ttg::BlockedEncodingAttr>(
-        buildIMEncoding(tt, threadsPerWarp, numWarps, c.axis, c.extent, c.split));
+        buildIMEncoding(tt, threadsPerWarp, numWarps, c.axis, c.extent, c.split, c.chunk));
     if (rebuilt && rebuilt != be)
       encSubst.insert({be, rebuilt});
   };
@@ -404,6 +421,7 @@ struct RewriteIMLayoutPass
     // Walk all memory ops and compute the IM-optimal encoding.
     llvm::MapVector<Operation *, Attribute> layoutMap;
 
+    bool chunkUnplaced = false;
     mod.walk([&](Operation *op) {
       Value ptr = getMemAccessPtr(op);
       if (!ptr)
@@ -411,12 +429,21 @@ struct RewriteIMLayoutPass
       auto tensorType = dyn_cast<RankedTensorType>(ptr.getType());
       if (!tensorType || !isa<triton::PointerType>(tensorType.getElementType()))
         return;
+      // A chunk applies to the lane axis, which a tile of rank 2 or more names only through
+      // a bank axis.
+      chunkUnplaced |= choice->chunk > 0 && choice->axis < 0 && tensorType.getRank() > 1;
 
       Attribute newEnc = buildIMEncoding(tensorType, threadsPerWarp, numWarps,
-                                         choice->axis, choice->extent, choice->split);
+                                         choice->axis, choice->extent, choice->split,
+                                         choice->chunk);
       if (newEnc)
         layoutMap[op] = newEnc;
     });
+    if (chunkUnplaced) {
+      mod.emitError() << "im.lane_chunk needs a bank axis on a tile of rank 2 or more, to "
+                      << "know which axis carries the lanes.";
+      return signalPassFailure();
+    }
 
     // Insert ConvertLayoutOps around each memory op.
     for (auto &[op, enc] : layoutMap) {

@@ -24,6 +24,7 @@ namespace mlir {
 namespace triton {
 namespace im {
 #define GEN_PASS_DEF_IMSTORAGELAYOUT
+#define GEN_PASS_DEF_IMSELECTLAYOUT
 #include "triton/Conversion/TritonIMToLLVM/Passes.h.inc"
 } // namespace im
 } // namespace triton
@@ -368,38 +369,55 @@ int64_t baseArg(Value p) {
 }
 
 /// The access's stamp, or nullopt when its address is outside the model.
-std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
+/// An access's address as its tiles, by dim, and its iteration terms, by significance.
+struct Split {
+  int64_t arg = -1;
+  int64_t base = 0;
+  SmallVector<Term> tiles, iters;
+};
+
+std::optional<Split> splitAddress(Operation *op, Value ptr) {
   auto pe = pointerExpr(ptr);
   if (!pe)
     return std::nullopt;
-  int64_t arg = pe->first;
-  Expr &e = pe->second;
-  llvm::erase_if(e.terms,
-                 [](const Term &t) { return t.stride.constant() && t.stride.factor == 0; });
+  Split s;
+  s.arg = pe->first;
+  s.base = pe->second.base;
   auto ty = dyn_cast<RankedTensorType>(ptr.getType());
-  SmallVector<Term> tiles, iters;
-  for (const Term &t : e.terms) {
+  for (const Term &t : pe->second.terms) {
+    if (t.stride.constant() && t.stride.factor == 0)
+      continue;
     if (t.kind == Term::Tile) {
       if (!ty || t.dim >= ty.getRank() || ty.getShape()[t.dim] != t.extent ||
           !llvm::isPowerOf2_64(t.extent) ||
-          llvm::any_of(tiles, [&](const Term &u) { return u.dim == t.dim; }))
+          llvm::any_of(s.tiles, [&](const Term &u) { return u.dim == t.dim; }))
         return std::nullopt;
-      tiles.push_back(t);
+      s.tiles.push_back(t);
     } else {
       if (t.kind == Term::Iv && !t.source->isProperAncestor(op))
         return std::nullopt;
-      iters.push_back(t);
+      s.iters.push_back(t);
     }
   }
-  llvm::sort(tiles, [](const Term &a, const Term &b) { return a.dim < b.dim; });
+  llvm::sort(s.tiles, [](const Term &a, const Term &b) { return a.dim < b.dim; });
   // The replay runs program ids x fastest and a loop's body before its next iteration.
-  llvm::stable_sort(iters, [](const Term &a, const Term &b) {
+  llvm::stable_sort(s.iters, [](const Term &a, const Term &b) {
     if (a.kind != b.kind)
       return a.kind == Term::Iv;
     if (a.kind == Term::Iv)
       return loopDepth(a.source) > loopDepth(b.source);
     return a.dim < b.dim;
   });
+  return s;
+}
+
+std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
+  auto s = splitAddress(op, ptr);
+  if (!s)
+    return std::nullopt;
+  int64_t arg = s->arg;
+  auto ty = dyn_cast<RankedTensorType>(ptr.getType());
+  const SmallVector<Term> &tiles = s->tiles, &iters = s->iters;
   Images im;
   if (!tiles.empty()) {
     auto r = tileImages(ty, tiles);
@@ -431,7 +449,7 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
   Builder b(op->getContext());
   return b.getDictionaryAttr({
       b.getNamedAttr("operand_arg", b.getI64IntegerAttr(arg)),
-      b.getNamedAttr("base", b.getI64IntegerAttr(e.base)),
+      b.getNamedAttr("base", b.getI64IntegerAttr(s->base)),
       b.getNamedAttr("reg_bits", b.getI64IntegerAttr(im.regBits)),
       b.getNamedAttr("tiles", b.getI64IntegerAttr((int64_t)tiles.size())),
       b.getNamedAttr("terms", b.getDenseI64ArrayAttr(words)),
@@ -469,6 +487,195 @@ struct IMStorageLayoutPass
   }
 };
 
+// --------------------------------------------------------------------------
+// Picking the lane chunk with the move in view
+// --------------------------------------------------------------------------
+
+using BitMap = SmallVector<std::pair<int64_t, int64_t>>; // per element bit: (lane, slot)
+
+/// The access's map from its argument's element-index bits to (lane, slot) under the tile
+/// layout of `ty`, for `nbits` bits. Each stride must be a constant power of two, as must the
+/// trip of every loop below the outermost iteration term, which takes every bit above it, and
+/// each bit must fall in exactly one term. nullopt otherwise.
+std::optional<BitMap> elementBitMap(const Split &s, RankedTensorType ty, int nbits) {
+  if (s.base != 0)
+    return std::nullopt;
+  BitMap map(nbits, {0, 0});
+  SmallVector<bool> seen(nbits, false);
+  auto claim = [&](int64_t bit, int64_t lane, int64_t slot) {
+    if (bit >= nbits)
+      return true; // past the argument's last element
+    if (bit < 0 || seen[bit])
+      return false;
+    seen[bit] = true;
+    map[bit] = {lane, slot};
+    return true;
+  };
+  auto log2Of = [](const Sym &st) -> int64_t {
+    return st.constant() && st.factor > 0 && llvm::isPowerOf2_64(st.factor)
+               ? (int64_t)llvm::Log2_64(st.factor)
+               : -1;
+  };
+  Images im;
+  if (!s.tiles.empty()) {
+    auto r = tileImages(ty, s.tiles);
+    if (!r)
+      return std::nullopt;
+    im = *r;
+  }
+  size_t at = 0;
+  for (const Term &t : s.tiles) {
+    int64_t k = log2Of(t.stride);
+    if (k < 0)
+      return std::nullopt;
+    for (int i = 0; i < (int)llvm::Log2_64(t.extent); ++i, at += 2)
+      if (!claim(k + i, im.laneReg[at], im.laneReg[at + 1]))
+        return std::nullopt;
+  }
+  int64_t multLog = im.regBits;
+  for (size_t j = 0; j < s.iters.size(); ++j) {
+    const Term &t = s.iters[j];
+    int64_t k = log2Of(t.stride), ebits = nbits;
+    if (k < 0)
+      return std::nullopt;
+    if (j + 1 < s.iters.size()) {
+      // A program id below another term would need the grid, which a compile does not know.
+      auto loop = dyn_cast_or_null<scf::ForOp>(t.source);
+      auto lb = loop ? getConstantIntValue(loop.getLowerBound()) : std::nullopt;
+      auto ub = loop ? getConstantIntValue(loop.getUpperBound()) : std::nullopt;
+      auto step = loop ? getConstantIntValue(loop.getStep()) : std::nullopt;
+      if (!lb || !ub || !step || *step <= 0 || *ub <= *lb)
+        return std::nullopt;
+      int64_t trip = (*ub - *lb + *step - 1) / *step;
+      if (!llvm::isPowerOf2_64(trip))
+        return std::nullopt;
+      ebits = llvm::Log2_64(trip);
+    }
+    for (int64_t i = 0; i < ebits && k + i < nbits; ++i)
+      if (!claim(k + i, 0, int64_t(1) << (multLog + i)))
+        return std::nullopt;
+    multLog += ebits;
+  }
+  if (!llvm::all_of(seen, [](bool x) { return x; }))
+    return std::nullopt;
+  return map;
+}
+
+/// Values whose (lane, slot) differs between two maps of n element bits: N - 2^(n - rank).
+int64_t movedValues(const BitMap &a, const BitMap &b) {
+  DenseMap<int, uint64_t> pivots;
+  for (size_t i = 0; i < a.size(); ++i) {
+    uint64_t v = (uint64_t)(a[i].first ^ b[i].first) << 40 | (uint64_t)(a[i].second ^ b[i].second);
+    while (v) {
+      int p = llvm::Log2_64(v);
+      auto it = pivots.find(p);
+      if (it == pivots.end()) {
+        pivots[p] = v;
+        break;
+      }
+      v ^= it->second;
+    }
+  }
+  int n = (int)a.size(), rank = (int)pivots.size();
+  return (int64_t(1) << n) - (int64_t(1) << (n - rank));
+}
+
+struct IMSelectLayoutPass
+    : public triton::im::impl::IMSelectLayoutBase<IMSelectLayoutPass> {
+  using IMSelectLayoutBase::IMSelectLayoutBase;
+
+  void runOnOperation() override {
+    ModuleOp mod = getOperation();
+    MLIRContext *ctx = &getContext();
+    auto inc = mod->getAttrOfType<DenseI64ArrayAttr>("im.incoming");
+    // A stated placement is the user's, never second-guessed.
+    if (!inc || mod->hasAttr("im.lane_chunk") || mod->hasAttr("im.bank_split") ||
+        mod->hasAttr("im.bank_axis"))
+      return;
+    DenseMap<int64_t, BitMap> incoming;
+    ArrayRef<int64_t> w = inc.asArrayRef();
+    for (size_t i = 0; i + 1 < w.size();) {
+      int64_t arg = w[i], n = w[i + 1];
+      if (n < 0 || n > 40 || i + 2 + 2 * n > w.size()) {
+        mod.emitError() << "im.incoming is malformed at word " << i;
+        return signalPassFailure();
+      }
+      BitMap m;
+      for (int64_t b = 0; b < n; ++b)
+        m.push_back({w[i + 2 + 2 * b], w[i + 3 + 2 * b]});
+      incoming[arg] = m;
+      i += 2 + 2 * n;
+    }
+
+    struct Access {
+      Split split;
+      RankedTensorType ty;
+    };
+    llvm::MapVector<int64_t, Access> accesses;
+    bool outside = false;
+    mod.walk([&](Operation *op) {
+      Value ptr;
+      if (auto ld = dyn_cast<tt::LoadOp>(op))
+        ptr = ld.getPtr();
+      else if (auto st = dyn_cast<tt::StoreOp>(op))
+        ptr = st.getPtr();
+      else
+        return;
+      auto s = splitAddress(op, ptr);
+      if (!s || !incoming.count(s->arg))
+        return;
+      auto ty = dyn_cast<RankedTensorType>(ptr.getType());
+      outside |= !ty || ty.getRank() != 1 ||
+                 !isa_and_nonnull<ttg::BlockedEncodingAttr>(ty.getEncoding());
+      if (!outside && !accesses.count(s->arg))
+        accesses.insert({s->arg, {*s, ty}});
+    });
+    // The chunk family covers 1-D tiles here, the lanes on their one axis.
+    if (outside || accesses.empty())
+      return;
+
+    int lanes = ttg::TritonGPUDialect::getThreadsPerWarp(mod);
+    int numWarps = ttg::lookupNumWarps(mod.getOperation());
+    auto dq = mod->getAttrOfType<IntegerAttr>("im.dq_bits");
+    int64_t tile = accesses.front().second.ty.getShape()[0];
+    auto ptrTy = cast<tt::PointerType>(accesses.front().second.ty.getElementType());
+    int64_t elemBits = ptrTy.getPointeeType().getIntOrFloatBitWidth();
+    if (!dq || elemBits <= 0 ||
+        llvm::any_of(accesses, [&](auto &kv) { return kv.second.ty.getShape()[0] != tile; }))
+      return;
+    // A lane keeps whole column words, so the kernel issues the same commands at every
+    // candidate and only the move tells them apart.
+    int64_t word = std::max<int64_t>(1, dq.getInt() / elemBits);
+    int64_t dflt = (int64_t)llvm::bit_floor((uint64_t)std::max<int64_t>(1, tile / lanes));
+    SmallVector<int64_t> report;
+    int64_t best = dflt, bestMoved = -1;
+    for (int64_t c = std::min(word, dflt); c <= dflt; c *= 2) {
+      int64_t moved = 0;
+      for (auto &[arg, a] : accesses) {
+        auto be = cast<ttg::BlockedEncodingAttr>(a.ty.getEncoding());
+        auto enc = ttg::BlockedEncodingAttr::get(ctx, a.ty.getShape(), SmallVector<unsigned>{(unsigned)c},
+                                                 SmallVector<unsigned>{0}, numWarps, lanes,
+                                                 be.getCGALayout());
+        auto cand = RankedTensorType::get(a.ty.getShape(), a.ty.getElementType(), enc);
+        auto m = elementBitMap(a.split, cand, (int)incoming[arg].size());
+        if (!m)
+          return; // this access is outside the model, so the pass states nothing
+        moved += movedValues(incoming[arg], *m);
+      }
+      report.append({c, moved});
+      // Fewest values moved, and among equals the largest chunk, the default.
+      if (bestMoved < 0 || moved <= bestMoved) {
+        best = c;
+        bestMoved = moved;
+      }
+    }
+    Builder b(ctx);
+    mod->setAttr("im.select_layout", b.getDenseI64ArrayAttr(report));
+    if (best != dflt)
+      mod->setAttr("im.lane_chunk", b.getI64IntegerAttr(best));
+  }
+};
+
 } // namespace
 
 namespace mlir {
@@ -477,6 +684,10 @@ namespace im {
 
 std::unique_ptr<OperationPass<ModuleOp>> createIMStorageLayoutPass() {
   return std::make_unique<IMStorageLayoutPass>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>> createIMSelectLayoutPass() {
+  return std::make_unique<IMSelectLayoutPass>();
 }
 
 } // namespace im

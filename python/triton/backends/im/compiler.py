@@ -223,6 +223,18 @@ class IMOptions:
     # last before scf-to-cf), which the lowering states as @__pim_storage_table and the runtime
     # places by. Off until the runtime's first-touch slots agree with it on every kernel.
     im_storage_layout: bool = False
+    # Values each lane holds contiguously on the lane axis, so the tile repeats over the
+    # registers and lanes take the index bits just above the chunk. 0 keeps one chunk
+    # of shape / lanes. A power of two, and a bank axis on tiles of rank 2 or more.
+    im_lane_chunk: int = 0
+    # The layout each pointer argument's data arrives in from the kernel that wrote it, as a
+    # map from its element-index bits to (lane, slot): "arg:lane/slot,lane/slot,...;arg:...",
+    # element bit 0 first. im_select_layout reads it.
+    im_incoming: str = ""
+    # Pick im_lane_chunk with im-select-layout, the chunk that moves the fewest incoming values
+    # among those that keep whole column words in a lane. A stated chunk, split or bank axis
+    # stays as stated.
+    im_select_layout: bool = False
 
     def __post_init__(self):
         bad = set(self.skip_passes) - _SKIPPABLE
@@ -275,6 +287,19 @@ class IMOptions:
         return ",".join(f"{f.name}={getattr(self, f.name)!r}" for f in fields(self))
 
 
+def _incoming(text: str) -> list[int]:
+    """im_incoming as the words im-select-layout reads: per argument, the argument, its bit
+    count, then a (lane, slot) pair per element bit."""
+    words = []
+    for part in filter(None, (p.strip() for p in text.split(";"))):
+        arg, _, bits = part.partition(":")
+        pairs = [tuple(int(x) for x in b.split("/")) for b in bits.split(",") if b.strip()]
+        if not pairs or any(len(p) != 2 for p in pairs):
+            raise ValueError(f"im_incoming={text!r}; want arg:lane/slot,lane/slot;...")
+        words += [int(arg), len(pairs), *(v for p in pairs for v in p)]
+    return words
+
+
 def _stamp_module(mod, options: IMOptions) -> None:
     """State the im_* options on the module as the IM passes read them."""
     builder = ir.builder(mod.context)
@@ -315,6 +340,10 @@ def _stamp_module(mod, options: IMOptions) -> None:
         stamp("im.bank_split", array(_ints(options.im_bank_split)))
     if options.im_bank_axis >= 0:
         stamp("im.bank_axis", f"{options.im_bank_axis} : i64")
+    if options.im_lane_chunk:
+        stamp("im.lane_chunk", f"{int(options.im_lane_chunk)} : i64")
+    if options.im_incoming:
+        stamp("im.incoming", array(_incoming(options.im_incoming)))
 
 
 class IMBackend(BaseBackend):
@@ -431,6 +460,9 @@ class IMBackend(BaseBackend):
             options.num_banks,     # threads_per_warp ← num_banks
             options.num_ctas,
         )
+        # It states im.lane_chunk, which rewrite-im-layout builds the layout from.
+        if options.im_select_layout:
+            passes.convert.add_im_select_layout(pm)
         passes.convert.add_rewrite_im_layout(pm)
         # It places against the lane layout, so it follows rewrite-im-layout.
         passes.convert.add_im_load_cluster(pm)

@@ -85,6 +85,22 @@ def IMStorageLayout : Pass<"im-storage-layout", "mlir::ModuleOp"> {
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
 }
 
+def IMSelectLayout : Pass<"im-select-layout", "mlir::ModuleOp"> {
+  let summary = "Pick the lane chunk that moves the fewest incoming values";
+  let description = [{
+    Reads im.incoming, the layout each pointer argument's data arrives in, as a
+    map from its element-index bits to lane and slot bits. For every lane chunk
+    that keeps whole column words in a lane, it builds the 1-D tile layout
+    rewrite-im-layout would build, derives the map that layout gives each
+    access, and counts the values whose lane or slot differs by the rank of the
+    two maps' sum. It stamps the chunk that moves the fewest as im.lane_chunk,
+    the default among equals, and every candidate's count as im.select_layout.
+    A stated im.lane_chunk, im.bank_split or im.bank_axis is left alone.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
+
 // Stamps what the runtimes need to know about each operand, read back through
 // emitPimLayoutTable.
 def IMOperandResidencyLayout

@@ -20,6 +20,7 @@ std::unique_ptr<OperationPass<ModuleOp>> createConvertTritonIMToLLVMPass();
 std::unique_ptr<OperationPass<ModuleOp>> createRewriteIMLayoutPass();
 std::unique_ptr<OperationPass<ModuleOp>> createIMLinearLayoutsPass();
 std::unique_ptr<OperationPass<ModuleOp>> createIMStorageLayoutPass();
+std::unique_ptr<OperationPass<ModuleOp>> createIMSelectLayoutPass();
 std::unique_ptr<OperationPass<ModuleOp>> createIMOperandResidencyLayoutPass();
 std::unique_ptr<OperationPass<ModuleOp>> createIMTileBoundaryPass();
 std::unique_ptr<OperationPass<ModuleOp>> createIMLaneFoldPass();
