@@ -276,6 +276,18 @@ static void emitPimStorageTable(ModuleOp mod) {
   emitI32(b, loc, "__pim_storage_rec_words", kStoreRecWords);
 }
 
+/// The device's bank-address fields a lane's index takes, low bit first (im_lane_banks), so a
+/// runtime whose lanes span several banks places each lane where the compiler put it.
+static void emitLaneBanks(ModuleOp mod) {
+  auto fields = mod->getAttrOfType<DenseI64ArrayAttr>("im.lane_banks");
+  if (!fields)
+    return;
+  OpBuilder b = OpBuilder::atBlockBegin(mod.getBody());
+  Location loc = mod.getLoc();
+  emitI32Table(b, loc, "__pim_lane_banks", SmallVector<int32_t>(fields.asArrayRef()));
+  emitI32(b, loc, "__pim_lane_banks_count", (int32_t)fields.size());
+}
+
 // --------------------------------------------------------------------------
 // Anaheim's placement, for the anaheim runtime
 // --------------------------------------------------------------------------
@@ -714,6 +726,7 @@ LogicalResult mlir::triton::im::emitArtifact(ModuleOp mod) {
   emitOptiPimStatements(mod);
   emitPimLayoutTable(mod);
   emitPimStorageTable(mod);
+  emitLaneBanks(mod);
   emitAnaheimPolyGroups(mod);
   emitDccTileMac(mod);
   if (failed(emitDccAccGrf(mod)))

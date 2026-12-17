@@ -83,7 +83,7 @@ def _add_cse(pm, skip) -> None:
 _FLAGS = ("im_persistent", "im_tile_prologue_first", "im_price_folds", "im_derive_bank_axis",
           "im_dcc_relu_opcode", "im_dcc_tile_mac", "im_dcc_acc_grf", "im_dcc_mac_addressing",
           "im_dcc_return_from_input", "im_optipim_conv", "im_optipim_roles", "im_optipim_mac",
-          "im_optipim_hold_input", "im_optipim_vertical")
+          "im_optipim_hold_input", "im_optipim_vertical", "im_barriers")
 
 
 @dataclass(frozen=True)
@@ -243,6 +243,13 @@ class IMOptions:
     # those program ids pick, stated in each storage map (so it needs im_storage_layout), and
     # every device numbers its own slots. Empty keeps one device.
     im_device_axes: str = ""
+    # Lower each tl.debug_barrier to a call of the runtime's __pim_barrier, for a target that
+    # orders its commands with barriers. Off, they are erased like the barriers membar adds.
+    im_barriers: bool = False
+    # The device's bank-address fields a lane's index takes, low bit first, as the target's
+    # runtime numbers them. The fields left out are the lane's own banks, which its slots name.
+    # Empty keeps one bank a lane.
+    im_lane_banks: str = ""
 
     def __post_init__(self):
         bad = set(self.skip_passes) - _SKIPPABLE
@@ -286,6 +293,17 @@ class IMOptions:
         if axes and not self.im_storage_layout:
             raise ValueError("im_device_axes states the device in the storage maps, set "
                              "im_storage_layout too")
+        if self.im_lane_banks:
+            try:
+                fields = _ints(self.im_lane_banks)
+            except ValueError:
+                fields = []
+            if not fields or min(fields) < 0 or len(set(fields)) != len(fields):
+                raise ValueError(f"im_lane_banks={self.im_lane_banks!r}; want distinct field "
+                                 "numbers, e.g. \"0,1,2\"")
+            if not self.im_storage_layout:
+                raise ValueError("im_lane_banks names where the storage maps' lanes sit, set "
+                                 "im_storage_layout too")
         if self.im_polygroups:
             try:
                 groups = _polygroups(self.im_polygroups)
@@ -370,6 +388,8 @@ def _stamp_module(mod, options: IMOptions) -> None:
     if options.im_device_axes:
         mask = sum(1 << "xyz".index(a) for a in str(options.im_device_axes))
         stamp("im.device_axes", f"{mask} : i64")
+    if options.im_lane_banks:
+        stamp("im.lane_banks", array(_ints(options.im_lane_banks)))
 
 
 class IMBackend(BaseBackend):

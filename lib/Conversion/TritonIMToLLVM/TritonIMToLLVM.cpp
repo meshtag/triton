@@ -134,6 +134,11 @@ struct IMThreadIdOpConversion : public RewritePattern {
 /// side effect that also updates allocation.offset attrs that
 /// downstream patterns require), but those barriers must be erased
 /// before final lowering. This pattern erases them.
+///
+/// A barrier the kernel wrote (tl.debug_barrier) under im_barriers carries
+/// im.kernel_barrier, set before membar runs, and lowers to a call of the
+/// runtime's __pim_barrier instead, for a target that orders its commands
+/// with barriers.
 struct IMBarrierOpErase
     : public ConvertOpToLLVMPattern<triton::gpu::BarrierOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -142,6 +147,14 @@ struct IMBarrierOpErase
   matchAndRewrite(triton::gpu::BarrierOp op,
                   typename triton::gpu::BarrierOp::Adaptor /*adaptor*/,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op->hasAttr("im.kernel_barrier")) {
+      auto mod = op->getParentOfType<ModuleOp>();
+      auto voidTy = LLVM::LLVMVoidType::get(rewriter.getContext());
+      LLVM::LLVMFuncOp fn = triton::im::getOrDeclareRuntimeFn(
+          rewriter, mod, op.getLoc(), "__pim_barrier",
+          LLVM::LLVMFunctionType::get(voidTy, {}));
+      LLVM::CallOp::create(rewriter, op.getLoc(), fn, ValueRange{});
+    }
     rewriter.eraseOp(op);
     return success();
   }
@@ -716,6 +729,11 @@ struct ConvertTritonIMToLLVM
     //    around shared-memory-reading layout conversions. IM has no
     //    real shared memory so those barriers are no-ops — they're
     //    erased by IMBarrierOpErase below. --
+    // The kernel's own barriers, told apart from those membar adds next.
+    if (mod->hasAttr("im.barriers"))
+      mod.walk([&](triton::gpu::BarrierOp b) {
+        b->setAttr("im.kernel_barrier", UnitAttr::get(context));
+      });
     ModuleAllocation allocation(mod);
     triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
     ModuleMembarAnalysis membarPass(&allocation);
