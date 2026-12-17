@@ -90,8 +90,15 @@ struct Term {
   Operation *source = nullptr; // Tile: the make_range. Iv: the scf.for.
   int64_t extent = 0;          // Tile: the range's size.
   Sym stride;                  // Elements per step of the term's coordinate.
-  int64_t shift = 0, width = -1; // Pid: the bits [shift, shift + width) of it, -1 the rest.
+  // Pid and Tile: the bits [shift, shift + width) of the coordinate, a width of -1 the rest.
+  int64_t shift = 0, width = -1;
 };
+
+/// The bits of its dim's index a tile term holds.
+int64_t tileBits(const Term &t) {
+  int64_t left = std::max<int64_t>((int64_t)llvm::Log2_64(t.extent) - t.shift, 0);
+  return t.width < 0 ? left : std::min(t.width, left);
+}
 
 struct Expr {
   SmallVector<Term> terms;
@@ -218,7 +225,8 @@ std::optional<Expr> linearize(Value v, int depth = 0) {
       return std::nullopt;
     return e;
   }
-  // A program id divided or taken modulo a power of two is a range of its bits, a digit.
+  // A program id or a tile's index divided or taken modulo a power of two is a range of its
+  // bits, a digit.
   if (isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp, arith::ShRSIOp,
           arith::ShRUIOp, arith::AndIOp>(d)) {
     auto c = foldSym(d->getOperand(1));
@@ -226,7 +234,7 @@ std::optional<Expr> linearize(Value v, int depth = 0) {
     if (!c || !c->constant() || c->factor <= 0 || !e || e->base != 0 || e->terms.size() != 1)
       return std::nullopt;
     Term t = e->terms.front();
-    if (t.kind != Term::Pid || !t.stride.constant() || t.stride.factor != 1)
+    if (t.kind == Term::Iv || !t.stride.constant() || t.stride.factor != 1)
       return std::nullopt;
     int64_t f = c->factor;
     bool shifts = isa<arith::ShRSIOp, arith::ShRUIOp>(d);
@@ -302,19 +310,20 @@ std::optional<Images> tileImages(RankedTensorType ty, ArrayRef<Term> tiles) {
       (ll.hasInDim(kWarp) && ll.getInDimSize(kWarp) != 1) ||
       (ll.hasInDim(kBlock) && ll.getInDimSize(kBlock) != 1))
     return std::nullopt;
-  SmallVector<int> offset(ty.getRank(), -1);
   int nbits = 0;
-  for (const Term &t : tiles) {
-    offset[t.dim] = nbits;
-    nbits += llvm::Log2_64(t.extent);
-  }
+  for (const Term &t : tiles)
+    nbits += tileBits(t);
   if (nbits > 60)
     return std::nullopt;
+  // A basis vector's bits that the terms address, each term's bits of its dim side by side.
   auto project = [&](ArrayRef<int32_t> basis) {
     uint64_t v = 0;
-    for (size_t d = 0; d < basis.size(); ++d)
-      if (offset[d] >= 0)
-        v |= (uint64_t)basis[d] << offset[d];
+    int at = 0;
+    for (const Term &t : tiles) {
+      uint64_t mask = (uint64_t(1) << tileBits(t)) - 1;
+      v |= (((uint64_t)basis[t.dim] >> t.shift) & mask) << at;
+      at += tileBits(t);
+    }
     return v;
   };
   struct Hw {
@@ -418,16 +427,22 @@ std::optional<Split> splitAddress(Operation *op, Value ptr) {
     if (t.kind == Term::Tile) {
       if (!ty || t.dim >= ty.getRank() || ty.getShape()[t.dim] != t.extent ||
           !llvm::isPowerOf2_64(t.extent) ||
-          llvm::any_of(s.tiles, [&](const Term &u) { return u.dim == t.dim; }))
+          llvm::any_of(s.tiles, [&](const Term &u) { // two terms on the same bits of a dim
+            return u.dim == t.dim && u.shift < t.shift + tileBits(t) &&
+                   t.shift < u.shift + tileBits(u);
+          }))
         return std::nullopt;
-      s.tiles.push_back(t);
+      if (tileBits(t) > 0)
+        s.tiles.push_back(t);
     } else {
       if (t.kind == Term::Iv && !t.source->isProperAncestor(op))
         return std::nullopt;
       s.iters.push_back(t);
     }
   }
-  llvm::sort(s.tiles, [](const Term &a, const Term &b) { return a.dim < b.dim; });
+  llvm::sort(s.tiles, [](const Term &a, const Term &b) {
+    return a.dim != b.dim ? a.dim < b.dim : a.shift < b.shift;
+  });
   // The replay runs program ids x fastest and a loop's body before its next iteration.
   llvm::stable_sort(s.iters, [](const Term &a, const Term &b) {
     if (a.kind != b.kind)
@@ -459,6 +474,10 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
   // takes, since a program id has none.
   auto channels = op->getParentOfType<ModuleOp>()->getAttrOfType<IntegerAttr>("im.channels");
   int64_t channelBits = channels ? (int64_t)llvm::Log2_64(channels.getInt()) : 0;
+  // The program id axes that name the device (im_device_axes): all 31 bits of such an axis
+  // pick the unit, in the same word.
+  auto devices = op->getParentOfType<ModuleOp>()->getAttrOfType<IntegerAttr>("im.device_axes");
+  int64_t deviceAxes = devices ? devices.getInt() : 0;
   SmallVector<int64_t> words;
   auto pushSym = [&](const Sym &s) {
     words.push_back(s.factor);
@@ -468,7 +487,7 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
   for (const Term &t : llvm::concat<const Term>(tiles, iters)) {
     words.push_back(t.kind);
     words.push_back(t.dim);
-    words.push_back(t.extent);
+    words.push_back(t.kind == Term::Tile ? int64_t(1) << tileBits(t) : t.extent);
     pushSym(t.stride);
     if (t.kind == Term::Iv) {
       auto loop = cast<scf::ForOp>(t.source);
@@ -476,12 +495,14 @@ std::optional<DictionaryAttr> storageStamp(Operation *op, Value ptr) {
       pushSym(*foldSym(loop.getUpperBound()));
       words.push_back(*getConstantIntValue(loop.getStep()));
     } else {
-      // A program id's words: x's channel bits, of which a digit holds those in its range, then
-      // the digit's shift and width where a loop keeps its bound's arguments, both -1 for the
-      // whole program id.
-      int64_t chBits = t.kind == Term::Pid && t.dim == 0 ? channelBits : 0;
+      // A program id's words: the bits of it that pick a unit (x's channel bits, of which a
+      // digit holds those in its range, or all 31 of a device axis), then the digit's shift and
+      // width where a loop keeps its bound's arguments, both -1 for the whole coordinate.
+      int64_t unitBits = 0;
+      if (t.kind == Term::Pid)
+        unitBits = t.dim == 0 ? channelBits : (deviceAxes >> t.dim & 1) ? 31 : 0;
       bool whole = t.shift == 0 && t.width < 0;
-      words.append({chBits, 0, whole ? -1 : t.shift, t.width, -1, 0});
+      words.append({unitBits, 0, whole ? -1 : t.shift, t.width, -1, 0});
     }
   }
   Builder b(op->getContext());
@@ -566,7 +587,7 @@ std::optional<BitMap> elementBitMap(const Split &s, RankedTensorType ty, int nbi
     int64_t k = log2Of(t.stride);
     if (k < 0)
       return std::nullopt;
-    for (int i = 0; i < (int)llvm::Log2_64(t.extent); ++i, at += 2)
+    for (int i = 0; i < (int)tileBits(t); ++i, at += 2)
       if (!claim(k + i, im.laneReg[at], im.laneReg[at + 1]))
         return std::nullopt;
   }

@@ -239,6 +239,10 @@ class IMOptions:
     # id pick the channel, stated in each storage map (so it needs im_storage_layout), and an
     # instance runs on the banks of its channel. 1 keeps one channel.
     im_channels: int = 1
+    # The program id axes that name the device, "y", "z" or "yz": an instance runs on the device
+    # those program ids pick, stated in each storage map (so it needs im_storage_layout), and
+    # every device numbers its own slots. Empty keeps one device.
+    im_device_axes: str = ""
 
     def __post_init__(self):
         bad = set(self.skip_passes) - _SKIPPABLE
@@ -274,6 +278,13 @@ class IMOptions:
             raise ValueError(f"im_channels={self.im_channels!r}; want a power of two")
         if channels > 1 and not self.im_storage_layout:
             raise ValueError("im_channels states the channel in the storage maps, set "
+                             "im_storage_layout too")
+        axes = str(self.im_device_axes)
+        if axes not in ("", "y", "z", "yz"):
+            raise ValueError(f"im_device_axes={self.im_device_axes!r}; want \"y\", \"z\" or "
+                             "\"yz\" (the x program id picks the channel)")
+        if axes and not self.im_storage_layout:
+            raise ValueError("im_device_axes states the device in the storage maps, set "
                              "im_storage_layout too")
         if self.im_polygroups:
             try:
@@ -356,6 +367,9 @@ def _stamp_module(mod, options: IMOptions) -> None:
         stamp("im.incoming", array(_incoming(options.im_incoming)))
     if int(options.im_channels) > 1:
         stamp("im.channels", f"{int(options.im_channels)} : i64")
+    if options.im_device_axes:
+        mask = sum(1 << "xyz".index(a) for a in str(options.im_device_axes))
+        stamp("im.device_axes", f"{mask} : i64")
 
 
 class IMBackend(BaseBackend):

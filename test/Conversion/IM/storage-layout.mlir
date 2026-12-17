@@ -137,3 +137,60 @@ module attributes {im.channels = 32 : i64, "ttg.num-ctas" = 1 : i32, "ttg.num-wa
     tt.return
   }
 }
+
+// -----
+
+// A tile's index cut into digits: r / 4 with stride 64 and r % 4 with stride 1. Each digit is a
+// tile term of its own with the lane images of its bits, so the record keeps its form.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @tile_digits
+  // CHECK: tt.load {{.*}}im.storage = {base = 0 : i64, images = array<i64: 1, 0, 2, 0, 4, 0, 8, 0>, operand_arg = 0 : i64, reg_bits = 0 : i64, terms = array<i64: 0, 0, 4, 1, -1, -1, -1, 0, 0, 0, 2, -1, 0, 0, 0, 4, 64, -1, -1, -1, 0, 0, 2, -1, -1, 0>, tiles = 2 : i64}
+  tt.func @tile_digits(%x: !tt.ptr<f16>) {
+    %c4 = arith.constant 4 : i32
+    %c64 = arith.constant 64 : i32
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #blocked>
+    %c4s = tt.splat %c4 : i32 -> tensor<16xi32, #blocked>
+    %c64s = tt.splat %c64 : i32 -> tensor<16xi32, #blocked>
+    %hi = arith.divsi %r, %c4s : tensor<16xi32, #blocked>
+    %lo = arith.remsi %r, %c4s : tensor<16xi32, #blocked>
+    %h1 = arith.muli %hi, %c64s : tensor<16xi32, #blocked>
+    %o = arith.addi %h1, %lo : tensor<16xi32, #blocked>
+    %xp = tt.splat %x : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>, #blocked>
+    %p = tt.addptr %xp, %o : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %v = tt.load %p : tensor<16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// Program ids y and z name the device (im_device_axes = "yz"): each of their terms, a digit or
+// the whole program id, states 31 unit bits where the x program id states its channel bits.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+module attributes {im.device_axes = 6 : i64, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @devices
+  // CHECK: tt.load {{.*}}terms = array<i64: 0, 0, 16, 1, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 0, 0, 1024, -1, -1, -1, 0, 0, -1, -1, -1, 0, 2, 1, 0, 16, -1, -1, -1, 31, 0, -1, -1, -1, 0, 2, 2, 0, 64, -1, -1, -1, 31, 0, 2, -1, -1, 0>
+  tt.func @devices(%x: !tt.ptr<f16>) {
+    %c4 = arith.constant 4 : i32
+    %c16 = arith.constant 16 : i32
+    %c64 = arith.constant 64 : i32
+    %c1024 = arith.constant 1024 : i32
+    %px = tt.get_program_id x : i32
+    %py = tt.get_program_id y : i32
+    %pz = tt.get_program_id z : i32
+    %hz = arith.divsi %pz, %c4 : i32
+    %a = arith.muli %px, %c1024 : i32
+    %b = arith.muli %py, %c16 : i32
+    %c = arith.muli %hz, %c64 : i32
+    %ab = arith.addi %a, %b : i32
+    %abc = arith.addi %ab, %c : i32
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #blocked>
+    %o1 = tt.splat %abc : i32 -> tensor<16xi32, #blocked>
+    %o2 = arith.addi %o1, %r : tensor<16xi32, #blocked>
+    %xp = tt.splat %x : !tt.ptr<f16> -> tensor<16x!tt.ptr<f16>, #blocked>
+    %p = tt.addptr %xp, %o2 : tensor<16x!tt.ptr<f16>, #blocked>, tensor<16xi32, #blocked>
+    %v = tt.load %p : tensor<16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}
